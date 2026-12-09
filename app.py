@@ -14,6 +14,10 @@ Endpoints:
       from the pip package `imageio-ffmpeg` (bundled binary), so no
       system ffmpeg is needed on the host. Merges whose estimated size
       exceeds ~600 MB are refused with a JSON error.
+      `/api/download` also accepts `mp3=1` (no format_id needed): the
+      best audio stream is downloaded and converted to a real MP3
+      (libmp3lame, ~192 kbps, via the same bundled ffmpeg) and streamed
+      back as audio/mpeg.
 
 POST bodies (JSON or form) may carry the same fields as the query string,
 plus an optional `cookies` field: the text of a Netscape cookies.txt export
@@ -139,8 +143,9 @@ def _is_login_error(msg):
 
 
 def _request_params():
-    """url / format_id / cookies / merge / height from query, POST body,
-    or header. Returns (url, format_id, cookies, merge_bool, height_int)."""
+    """url / format_id / cookies / merge / height / mp3 from query, POST
+    body, or header. Returns (url, format_id, cookies, merge_bool,
+    height_int, mp3_bool)."""
     data = {}
     if request.method == "POST":
         data = request.get_json(silent=True) or {}
@@ -163,6 +168,8 @@ def _request_params():
                 cookies = ""
     merge_raw = get("merge")
     merge = merge_raw is True or str(merge_raw).lower() in ("1", "true", "yes")
+    mp3_raw = get("mp3")
+    mp3 = mp3_raw is True or str(mp3_raw).lower() in ("1", "true", "yes")
     height = None
     h_raw = get("height")
     if h_raw not in (None, ""):
@@ -172,7 +179,7 @@ def _request_params():
             height = None
         if height is not None and not (16 <= height <= 4320):
             height = None
-    return get("url"), get("format_id"), cookies or "", merge, height
+    return get("url"), get("format_id"), cookies or "", merge, height, mp3
 
 
 @contextlib.contextmanager
@@ -391,9 +398,54 @@ def health():
     return jsonify({"ok": True, "service": "vidsave", "yt_dlp": yt_dlp.version.__version__})
 
 
+@app.route("/api/app-version", methods=["GET", "POST"])
+def api_app_version():
+    """Latest Flutter-app build, for the app's in-app update check.
+
+    Returns {"versionCode": int, "versionName": str, "apkUrl": str,
+    "notes": str}. Values are editable server-side WITHOUT a code
+    change: put a JSON file `app_version.json` next to app.py (same
+    keys), or set env vars APP_VERSION_CODE / APP_VERSION_NAME /
+    APP_APK_URL / APP_UPDATE_NOTES (env wins over the file). Defaults
+    describe the first Flutter build (1 / 1.0.0, no APK offered), so
+    the app stays silent until a real update is published here."""
+    data = {"versionCode": 1, "versionName": "1.0.0", "apkUrl": "", "notes": ""}
+    try:
+        path = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                            "app_version.json")
+        if os.path.isfile(path):
+            import json
+            with open(path, encoding="utf-8") as fh:
+                saved = json.load(fh)
+            if isinstance(saved, dict):
+                for k in data:
+                    if saved.get(k) not in (None, ""):
+                        data[k] = saved[k]
+    except Exception:
+        pass
+    env_map = {
+        "versionCode": "APP_VERSION_CODE",
+        "versionName": "APP_VERSION_NAME",
+        "apkUrl": "APP_APK_URL",
+        "notes": "APP_UPDATE_NOTES",
+    }
+    for key, env_name in env_map.items():
+        v = os.environ.get(env_name)
+        if v:
+            data[key] = v
+    try:
+        data["versionCode"] = int(data["versionCode"])
+    except (TypeError, ValueError):
+        data["versionCode"] = 1
+    data["versionName"] = str(data["versionName"])
+    data["apkUrl"] = str(data["apkUrl"])
+    data["notes"] = str(data["notes"])
+    return jsonify(data)
+
+
 @app.route("/api/info", methods=["GET", "POST"])
 def api_info():
-    url, _fid, cookies, _merge, _height = _request_params()
+    url, _fid, cookies, _merge, _height, _mp3 = _request_params()
     if not valid_url(url):
         return jsonify({"error": "Invalid URL"}), 400
     if len(cookies) > MAX_COOKIES_LEN:
@@ -561,18 +613,101 @@ def _merged_response(url, cookiefile, format_id, height):
     return resp
 
 
+def _mp3_response(url, cookiefile):
+    """mp3=1 path: download the best audio stream and convert it to a
+    real MP3 (libmp3lame ~192 kbps) with the bundled ffmpeg, stream it
+    back as audio/mpeg, then delete the temp files."""
+    if not FFMPEG_EXE:
+        return jsonify({"error": "MP3 conversion is not available on this server"}), 501
+    try:
+        info, _s = _extract(url, cookiefile)
+    except Exception as e:
+        body, status = _extract_error(e)
+        return jsonify(body), status
+    if info.get("_type") == "playlist":
+        entries = [e for e in (info.get("entries") or []) if e]
+        if not entries:
+            return jsonify({"error": "Empty playlist"}), 422
+        info = entries[0]
+
+    tmpdir = tempfile.mkdtemp(prefix="vidsave-mp3-")
+    last_err, out_path, strategy = None, None, ""
+    for name, opts, attempt_url in _strategies(url, cookiefile):
+        o = dict(opts)
+        o.update({
+            "format": "bestaudio/best",
+            "outtmpl": os.path.join(tmpdir, "dl.%(ext)s"),
+            "ffmpeg_location": FFMPEG_EXE,
+            "retries": 2,
+            "postprocessors": [{
+                "key": "FFmpegExtractAudio",
+                "preferredcodec": "mp3",
+                "preferredquality": "192",
+            }],
+        })
+        try:
+            with yt_dlp.YoutubeDL(o) as ydl:
+                ydl.extract_info(attempt_url, download=True)
+            mp3s = [os.path.join(tmpdir, f) for f in os.listdir(tmpdir)
+                    if f.lower().endswith(".mp3")
+                    and os.path.isfile(os.path.join(tmpdir, f))]
+            if mp3s:
+                out_path = max(mp3s, key=os.path.getsize)
+                strategy = name
+                break
+            last_err = RuntimeError("MP3 conversion produced no file")
+        except Exception as e:  # try the next strategy
+            last_err = e
+            for f in os.listdir(tmpdir):
+                try:
+                    os.remove(os.path.join(tmpdir, f))
+                except OSError:
+                    pass
+    if out_path is None:
+        shutil.rmtree(tmpdir, ignore_errors=True)
+        if last_err is not None:
+            body, status = _extract_error(last_err)
+            return jsonify(body), status
+        return jsonify({"error": "MP3 conversion failed"}), 502
+
+    total = os.path.getsize(out_path)
+    filename = safe_filename(info.get("title") or "audio", "mp3")
+
+    def gen():
+        try:
+            with open(out_path, "rb") as fh:
+                while True:
+                    chunk = fh.read(256 * 1024)
+                    if not chunk:
+                        break
+                    yield chunk
+        finally:
+            shutil.rmtree(tmpdir, ignore_errors=True)
+
+    resp = Response(stream_with_context(gen()), status=200,
+                    content_type="audio/mpeg")
+    resp.headers["Content-Length"] = str(total)
+    resp.headers["Content-Disposition"] = (
+        "attachment; filename*=UTF-8''" + urllib.parse.quote(filename))
+    resp.headers["X-VidSave-Strategy"] = strategy
+    resp.headers["X-VidSave-Mp3"] = "1"
+    return resp
+
+
 @app.route("/api/download", methods=["GET", "POST"])
 def api_download():
-    url, format_id, cookies, merge, height = _request_params()
+    url, format_id, cookies, merge, height, mp3 = _request_params()
     if not valid_url(url):
         return jsonify({"error": "Invalid URL"}), 400
-    if not merge and (not format_id or len(format_id) > 64):
+    if not merge and not mp3 and (not format_id or len(format_id) > 64):
         return jsonify({"error": "Missing format_id"}), 400
     if format_id and len(format_id) > 64:
         return jsonify({"error": "Missing format_id"}), 400
     if len(cookies) > MAX_COOKIES_LEN:
         return jsonify({"error": "Cookies too large"}), 400
     with _cookies_file(cookies) as cookiefile:
+        if mp3:
+            return _mp3_response(url, cookiefile)
         if merge:
             resp = _merged_response(url, cookiefile, format_id, height)
             if resp is not None:
