@@ -4,6 +4,16 @@ Endpoints:
   GET|POST /health
   GET|POST /api/info?url=<video page URL>
   GET|POST /api/download?url=<video page URL>&format_id=<id>
+      Each video format in /api/info carries `has_audio` (true when the
+      stream itself contains sound). DASH platforms (YouTube, Facebook…)
+      serve most resolutions as video-ONLY streams, so /api/download also
+      accepts `merge=1` (with a format_id, or a `height` instead): the
+      server downloads that video stream + the best audio track and muxes
+      them into ONE MP4 with ffmpeg stream-copy (no re-encode), streams
+      the merged file back, then deletes the temp files. ffmpeg comes
+      from the pip package `imageio-ffmpeg` (bundled binary), so no
+      system ffmpeg is needed on the host. Merges whose estimated size
+      exceeds ~600 MB are refused with a JSON error.
 
 POST bodies (JSON or form) may carry the same fields as the query string,
 plus an optional `cookies` field: the text of a Netscape cookies.txt export
@@ -28,6 +38,7 @@ import base64
 import contextlib
 import os
 import re
+import shutil
 import tempfile
 import urllib.parse
 import urllib.request
@@ -40,6 +51,19 @@ try:  # curl-cffi enables browser TLS impersonation in yt-dlp
     from yt_dlp.networking.impersonate import ImpersonateTarget
 except Exception:  # pragma: no cover - impersonation strategies just fail
     ImpersonateTarget = None
+
+# ffmpeg for the merge path: the imageio-ffmpeg pip package ships a static
+# binary (Render has no system ffmpeg); fall back to a system ffmpeg.
+FFMPEG_EXE = None
+try:
+    import imageio_ffmpeg
+    FFMPEG_EXE = imageio_ffmpeg.get_ffmpeg_exe()
+except Exception:  # pragma: no cover
+    FFMPEG_EXE = shutil.which("ffmpeg")
+
+# Refuse merges whose estimated total size exceeds this (server-side
+# download + mux must fit comfortably in the 300 s gunicorn timeout).
+MAX_MERGE_BYTES = 600 * 1024 * 1024
 
 app = Flask(__name__)
 
@@ -115,7 +139,8 @@ def _is_login_error(msg):
 
 
 def _request_params():
-    """url / format_id / cookies from query, POST body, or header."""
+    """url / format_id / cookies / merge / height from query, POST body,
+    or header. Returns (url, format_id, cookies, merge_bool, height_int)."""
     data = {}
     if request.method == "POST":
         data = request.get_json(silent=True) or {}
@@ -136,7 +161,18 @@ def _request_params():
                 cookies = base64.b64decode(b64).decode("utf-8", "replace")
             except Exception:
                 cookies = ""
-    return get("url"), get("format_id"), cookies or ""
+    merge_raw = get("merge")
+    merge = merge_raw is True or str(merge_raw).lower() in ("1", "true", "yes")
+    height = None
+    h_raw = get("height")
+    if h_raw not in (None, ""):
+        try:
+            height = int(str(h_raw).rstrip("pP"))
+        except (TypeError, ValueError):
+            height = None
+        if height is not None and not (16 <= height <= 4320):
+            height = None
+    return get("url"), get("format_id"), cookies or "", merge, height
 
 
 @contextlib.contextmanager
@@ -252,6 +288,21 @@ def _is_audio_only(f, vcodec, acodec, ext):
     return False
 
 
+def _fmt_has_audio(f, any_audio_track):
+    """Whether a video format's stream itself contains sound.
+
+    Legacy progressive formats (Facebook's sd/hd page-embed URLs, single
+    TikTok formats) leave BOTH codec fields unreported; when the page
+    offers no separate audio stream at all, such a file must be
+    self-contained — i.e. it does carry sound."""
+    acodec, vcodec = f.get("acodec"), f.get("vcodec")
+    if acodec not in (None, "none"):
+        return True
+    if acodec is None and vcodec is None and not any_audio_track:
+        return True
+    return False
+
+
 def pick_formats(info):
     """Deduplicate: best format per video height, plus audio-only options.
 
@@ -262,6 +313,11 @@ def pick_formats(info):
     formats = info.get("formats") or []
     if not formats and info.get("url"):
         formats = [info]
+    any_audio_track = any(
+        f.get("url") and f.get("acodec") not in (None, "none")
+        and _is_audio_only(f, f.get("vcodec"), f.get("acodec"),
+                           f.get("ext") or "")
+        for f in formats)
     best_video = {}   # height -> format dict
     unknown_video = {}  # format_id -> format dict (no height reported)
     best_audio = {}   # ext -> format dict
@@ -286,6 +342,7 @@ def pick_formats(info):
                     "ext": ext,
                     "filesize_approx": size,
                     "is_audio": True,
+                    "has_audio": True,
                     "note": (f.get("format_note") or "audio") + (
                         f" · {int(f['abr'])}kbps" if f.get("abr") else ""),
                 }
@@ -306,6 +363,7 @@ def pick_formats(info):
                     "ext": ext,
                     "filesize_approx": size,
                     "is_audio": False,
+                    "has_audio": _fmt_has_audio(f, any_audio_track),
                     "note": f.get("format_note") or f"{h}p",
                 })
         else:
@@ -318,6 +376,7 @@ def pick_formats(info):
                     "ext": ext,
                     "filesize_approx": size,
                     "is_audio": False,
+                    "has_audio": _fmt_has_audio(f, any_audio_track),
                     "note": f.get("format_note") or fid.upper(),
                 })
     videos = [best_video[h][1] for h in sorted(best_video, reverse=True)]
@@ -334,7 +393,7 @@ def health():
 
 @app.route("/api/info", methods=["GET", "POST"])
 def api_info():
-    url, _fid, cookies = _request_params()
+    url, _fid, cookies, _merge, _height = _request_params()
     if not valid_url(url):
         return jsonify({"error": "Invalid URL"}), 400
     if len(cookies) > MAX_COOKIES_LEN:
@@ -361,16 +420,164 @@ def api_info():
     })
 
 
+def _fmt_size(f):
+    return f.get("filesize") or f.get("filesize_approx") or 0
+
+
+def _pick_merge_target(info, format_id, height):
+    """(video_format, best_audio_format) raw format dicts for a merge.
+
+    video_format is None when nothing suitable is found. When `height`
+    is given instead of a format_id, the best video-only format at or
+    below that height wins (falling back to the best at any height)."""
+    formats = [f for f in (info.get("formats") or []) if f.get("url")]
+    if not formats and info.get("url"):
+        formats = [info]
+    videos, audios = [], []
+    for f in formats:
+        if f.get("ext") == "mhtml":
+            continue
+        if _is_audio_only(f, f.get("vcodec"), f.get("acodec"), f.get("ext") or ""):
+            if f.get("acodec") not in (None, "none"):
+                audios.append(f)
+        elif f.get("vcodec") != "none":
+            videos.append(f)
+    best_audio = max(audios, key=lambda f: (f.get("abr") or 0, _fmt_size(f)),
+                     default=None)
+    chosen = None
+    if format_id:
+        chosen = next((f for f in videos
+                       if str(f.get("format_id")) == str(format_id)), None)
+    if chosen is None and height:
+        under = [f for f in videos if f.get("height") and f["height"] <= height]
+        pool = under or videos
+        # Prefer a video-only stream at the largest height in the pool.
+        chosen = max(pool, key=lambda f: (f.get("height") or 0,
+                                          1 if f.get("acodec") in (None, "none") else 0,
+                                          _fmt_size(f)), default=None)
+    if chosen is None and not format_id and not height:
+        chosen = max(videos, key=lambda f: (f.get("height") or 0, _fmt_size(f)),
+                     default=None)
+    return chosen, best_audio
+
+
+def _merged_response(url, cookiefile, format_id, height):
+    """merge=1 path: download video+audio and mux into one MP4.
+
+    Returns a Flask response, or None when the chosen format already
+    contains audio (the caller then serves the plain direct stream)."""
+    if not FFMPEG_EXE:
+        return jsonify({"error": "Merge is not available on this server"}), 501
+    try:
+        info, _s = _extract(url, cookiefile)
+    except Exception as e:
+        body, status = _extract_error(e)
+        return jsonify(body), status
+    if info.get("_type") == "playlist":
+        entries = [e for e in (info.get("entries") or []) if e]
+        if not entries:
+            return jsonify({"error": "Empty playlist"}), 422
+        info = entries[0]
+    chosen, best_audio = _pick_merge_target(info, format_id, height)
+    if chosen is None:
+        return jsonify({"error": "No video format to merge"}), 422
+    if chosen.get("acodec") not in (None, "none"):
+        return None  # already has sound — direct stream is correct
+    if (chosen.get("acodec") is None and chosen.get("vcodec") is None
+            and best_audio is None):
+        # Legacy progressive format (Facebook sd/hd): codec fields are
+        # unreported and there is no separate audio stream — the file
+        # itself already contains sound, so serve it directly.
+        return None
+    if best_audio is None:
+        return jsonify({"error": "No audio track available to merge"}), 422
+    v_size, a_size = _fmt_size(chosen), _fmt_size(best_audio)
+    if v_size and a_size and v_size + a_size > MAX_MERGE_BYTES:
+        mb = (v_size + a_size) // (1024 * 1024)
+        return jsonify({
+            "error": (f"This quality is too large to merge on the server "
+                      f"(~{mb} MB). Use the Video only option instead."),
+            "code": "too_large",
+        }), 422
+
+    vid_id = str(chosen.get("format_id"))
+    selector = f"{vid_id}+bestaudio[ext=m4a]/{vid_id}+bestaudio/best"
+    tmpdir = tempfile.mkdtemp(prefix="vidsave-merge-")
+    last_err, out_path, strategy = None, None, ""
+    for name, opts, attempt_url in _strategies(url, cookiefile):
+        o = dict(opts)
+        o.update({
+            "format": selector,
+            "outtmpl": os.path.join(tmpdir, "dl.%(ext)s"),
+            "merge_output_format": "mp4",
+            "ffmpeg_location": FFMPEG_EXE,
+            "retries": 2,
+        })
+        try:
+            with yt_dlp.YoutubeDL(o) as ydl:
+                ydl.extract_info(attempt_url, download=True)
+            files = [os.path.join(tmpdir, f) for f in os.listdir(tmpdir)
+                     if os.path.isfile(os.path.join(tmpdir, f))]
+            if files:
+                out_path = max(files, key=os.path.getsize)
+                strategy = name
+                break
+            last_err = RuntimeError("Merge produced no file")
+        except Exception as e:  # try the next strategy
+            last_err = e
+            for f in os.listdir(tmpdir):
+                try:
+                    os.remove(os.path.join(tmpdir, f))
+                except OSError:
+                    pass
+    if out_path is None:
+        shutil.rmtree(tmpdir, ignore_errors=True)
+        if last_err is not None:
+            body, status = _extract_error(last_err)
+            return jsonify(body), status
+        return jsonify({"error": "Merge failed"}), 502
+
+    total = os.path.getsize(out_path)
+    filename = safe_filename(info.get("title") or "video", "mp4")
+
+    def gen():
+        try:
+            with open(out_path, "rb") as fh:
+                while True:
+                    chunk = fh.read(256 * 1024)
+                    if not chunk:
+                        break
+                    yield chunk
+        finally:
+            shutil.rmtree(tmpdir, ignore_errors=True)
+
+    resp = Response(stream_with_context(gen()), status=200,
+                    content_type="video/mp4")
+    resp.headers["Content-Length"] = str(total)
+    resp.headers["Content-Disposition"] = (
+        "attachment; filename*=UTF-8''" + urllib.parse.quote(filename))
+    resp.headers["X-VidSave-Strategy"] = strategy
+    resp.headers["X-VidSave-Merged"] = "1"
+    return resp
+
+
 @app.route("/api/download", methods=["GET", "POST"])
 def api_download():
-    url, format_id, cookies = _request_params()
+    url, format_id, cookies, merge, height = _request_params()
     if not valid_url(url):
         return jsonify({"error": "Invalid URL"}), 400
-    if not format_id or len(format_id) > 64:
+    if not merge and (not format_id or len(format_id) > 64):
+        return jsonify({"error": "Missing format_id"}), 400
+    if format_id and len(format_id) > 64:
         return jsonify({"error": "Missing format_id"}), 400
     if len(cookies) > MAX_COOKIES_LEN:
         return jsonify({"error": "Cookies too large"}), 400
     with _cookies_file(cookies) as cookiefile:
+        if merge:
+            resp = _merged_response(url, cookiefile, format_id, height)
+            if resp is not None:
+                return resp
+            # Chosen format already carries audio — serve it directly.
         try:
             info, strategy = _extract(url, cookiefile, format_id=format_id)
         except Exception as e:

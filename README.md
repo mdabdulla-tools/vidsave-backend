@@ -7,8 +7,18 @@ connected"** দেখায় — নিচের ধাপগুলো শে
 | Endpoint | Returns |
 |---|---|
 | `GET /health` | `{"ok": true, ...}` |
-| `GET\|POST /api/info?url=` | title, thumbnail, duration, platform, deduplicated format list, `strategy` |
+| `GET\|POST /api/info?url=` | title, thumbnail, duration, platform, deduplicated format list (each video format carries `has_audio`), `strategy` |
 | `GET\|POST /api/download?url=&format_id=` | streams the file as an attachment download |
+| `GET\|POST /api/download?url=&format_id=&merge=1` | downloads the video-only stream + best audio and streams back ONE MP4 with sound (ffmpeg stream-copy mux, no re-encode; ~600 MB estimated-size limit) |
+
+**v1.7:** DASH platforms (YouTube, Facebook…) serve most resolutions as
+video-ONLY streams, so downloads used to have no sound. `/api/info` now
+marks every video format with `has_audio`, and `/api/download` accepts
+`merge=1`: the server downloads the chosen video stream plus the best
+audio track and muxes them into a single MP4. ffmpeg comes from the
+pip package **`imageio-ffmpeg`** (in `requirements.txt`) — no system
+ffmpeg is needed on Render. Formats that already contain audio (e.g.
+Facebook's legacy SD/HD files) are served directly, merged or not.
 
 **v1.6:** extraction retries through a strategy chain (default →
 browser-impersonation → alternative client / Facebook mbasic), formats
