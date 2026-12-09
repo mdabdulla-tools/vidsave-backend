@@ -7,8 +7,19 @@ connected"** দেখায় — নিচের ধাপগুলো শে
 | Endpoint | Returns |
 |---|---|
 | `GET /health` | `{"ok": true, ...}` |
-| `GET /api/info?url=` | title, thumbnail, duration, platform, deduplicated format list |
-| `GET /api/download?url=&format_id=` | streams the file as an attachment download |
+| `GET\|POST /api/info?url=` | title, thumbnail, duration, platform, deduplicated format list, `strategy` |
+| `GET\|POST /api/download?url=&format_id=` | streams the file as an attachment download |
+
+**v1.6:** extraction retries through a strategy chain (default →
+browser-impersonation → alternative client / Facebook mbasic), formats
+with no reported height (Facebook SD/HD) are no longer dropped, and both
+endpoints accept an optional per-request `cookies` field (POST JSON/form,
+or base64 in the `X-Cookies-B64` header) — the user's own login cookies,
+used for that request only and deleted immediately, never stored or
+logged. Login-only content that still fails returns
+`{"code": "login_required"}`. To update the live service: push these
+files to the GitHub repo and let Render redeploy (Manual Deploy if
+auto-deploy is off).
 
 ---
 
