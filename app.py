@@ -18,6 +18,14 @@ Endpoints:
       best audio stream is downloaded and converted to a real MP3
       (libmp3lame, ~192 kbps, via the same bundled ffmpeg) and streamed
       back as audio/mpeg.
+  GET|POST /api/mux?video=<direct video URL>&audio=<direct audio URL>
+      For clients that extract direct stream URLs on-device (the app's
+      Facebook fallback: Facebook serves degraded, audio-less format
+      sets to datacenter IPs, but the full DASH set to the user's own
+      phone). Both URLs must be https on a *.fbcdn.net or facebook.com
+      host (SSRF guard). The server downloads both, muxes them with
+      ffmpeg stream-copy like merge=1, and streams one MP4 back; the
+      same ~600 MB total guard applies.
 
 POST bodies (JSON or form) may carry the same fields as the query string,
 plus an optional `cookies` field: the text of a Netscape cookies.txt export
@@ -43,6 +51,7 @@ import contextlib
 import os
 import re
 import shutil
+import subprocess
 import tempfile
 import urllib.parse
 import urllib.request
@@ -734,6 +743,147 @@ def _mp3_response(url, cookiefile):
         "attachment; filename*=UTF-8''" + urllib.parse.quote(filename))
     resp.headers["X-VidSave-Strategy"] = strategy
     resp.headers["X-VidSave-Mp3"] = "1"
+    return resp
+
+
+def _mux_url_ok(u):
+    """SSRF guard for /api/mux: https only, and the host must be a
+    Facebook CDN host (*.fbcdn.net) or a facebook.com host — the mux
+    endpoint must never become a general fetch proxy."""
+    if not u or len(u) > MAX_URL_LEN:
+        return False
+    try:
+        p = urllib.parse.urlparse(u)
+    except Exception:
+        return False
+    if p.scheme != "https" or not p.hostname:
+        return False
+    host = p.hostname.lower()
+    return (host == "fbcdn.net" or host.endswith(".fbcdn.net")
+            or host == "facebook.com" or host.endswith(".facebook.com"))
+
+
+class _TooLarge(Exception):
+    pass
+
+
+def _download_capped(url, path, max_bytes):
+    """Stream `url` to `path`, aborting past `max_bytes`. Returns the
+    number of bytes written; raises _TooLarge or the urlopen error."""
+    headers = {
+        "User-Agent": CHROME_HEADERS["User-Agent"],
+        "Referer": "https://www.facebook.com/",
+    }
+    req = urllib.request.Request(url, headers=headers)
+    total = 0
+    with urllib.request.urlopen(req, timeout=60) as up:
+        declared = up.headers.get("Content-Length")
+        if declared:
+            try:
+                if int(declared) > max_bytes:
+                    raise _TooLarge()
+            except ValueError:
+                pass
+        with open(path, "wb") as fh:
+            while True:
+                chunk = up.read(256 * 1024)
+                if not chunk:
+                    break
+                total += len(chunk)
+                if total > max_bytes:
+                    raise _TooLarge()
+                fh.write(chunk)
+    return total
+
+
+@app.route("/api/mux", methods=["GET", "POST"])
+def api_mux():
+    """/api/mux?video=<url>&audio=<url>: download two direct stream
+    URLs (extracted on-device by the app) and mux them into one MP4
+    with ffmpeg stream-copy — the same job merge=1 does, except the
+    client found the streams because the server's own extraction was
+    served a degraded, audio-less format set."""
+    data = {}
+    if request.method == "POST":
+        data = request.get_json(silent=True) or {}
+        if not data and request.form:
+            data = request.form.to_dict()
+
+    def get(key):
+        v = data.get(key)
+        if v is None or v == "":
+            v = request.args.get(key)
+        return (v or "").strip() if isinstance(v, str) else ""
+
+    video_url, audio_url = get("video"), get("audio")
+    if not _mux_url_ok(video_url) or not _mux_url_ok(audio_url):
+        return jsonify({"error": "Invalid URL"}), 400
+    if not FFMPEG_EXE:
+        return jsonify({"error": "Mux is not available on this server"}), 501
+
+    tmpdir = tempfile.mkdtemp(prefix="vidsave-mux-")
+    vpath = os.path.join(tmpdir, "video.mp4")
+    apath = os.path.join(tmpdir, "audio.m4a")
+    out_path = os.path.join(tmpdir, "out.mp4")
+    try:
+        try:
+            v_size = _download_capped(video_url, vpath, MAX_MERGE_BYTES)
+        except _TooLarge:
+            shutil.rmtree(tmpdir, ignore_errors=True)
+            return jsonify({
+                "error": ("This quality is too large to merge on the "
+                          "server. Use the Video only option instead."),
+                "code": "too_large",
+            }), 422
+        except Exception:
+            shutil.rmtree(tmpdir, ignore_errors=True)
+            return jsonify({"error": "Could not download the video track"}), 422
+        try:
+            _download_capped(audio_url, apath, MAX_MERGE_BYTES - v_size)
+        except _TooLarge:
+            shutil.rmtree(tmpdir, ignore_errors=True)
+            return jsonify({
+                "error": ("This quality is too large to merge on the "
+                          "server. Use the Video only option instead."),
+                "code": "too_large",
+            }), 422
+        except Exception:
+            shutil.rmtree(tmpdir, ignore_errors=True)
+            return jsonify({"error": "Could not download the audio track"}), 422
+        try:
+            proc = subprocess.run(
+                [FFMPEG_EXE, "-y", "-i", vpath, "-i", apath,
+                 "-map", "0:v:0", "-map", "1:a:0", "-c", "copy", out_path],
+                capture_output=True, timeout=280)
+        except Exception:
+            proc = None
+        if proc is None or proc.returncode != 0 or not os.path.isfile(out_path):
+            shutil.rmtree(tmpdir, ignore_errors=True)
+            return jsonify({"error": "Mux failed"}), 502
+    except Exception:
+        shutil.rmtree(tmpdir, ignore_errors=True)
+        return jsonify({"error": "Mux failed"}), 502
+
+    total = os.path.getsize(out_path)
+    filename = safe_filename("video", "mp4")
+
+    def gen():
+        try:
+            with open(out_path, "rb") as fh:
+                while True:
+                    chunk = fh.read(256 * 1024)
+                    if not chunk:
+                        break
+                    yield chunk
+        finally:
+            shutil.rmtree(tmpdir, ignore_errors=True)
+
+    resp = Response(stream_with_context(gen()), status=200,
+                    content_type="video/mp4")
+    resp.headers["Content-Length"] = str(total)
+    resp.headers["Content-Disposition"] = (
+        "attachment; filename*=UTF-8''" + urllib.parse.quote(filename))
+    resp.headers["X-VidSave-Mux"] = "1"
     return resp
 
 
