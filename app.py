@@ -347,17 +347,21 @@ def _is_audio_only(f, vcodec, acodec, ext):
     return False
 
 
-def _fmt_has_audio(f, any_audio_track):
+def _fmt_has_audio(f, any_audio_track, has_dash=False):
     """Whether a video format's stream itself contains sound.
 
     Legacy progressive formats (Facebook's sd/hd page-embed URLs, single
     TikTok formats) leave BOTH codec fields unreported; when the page
     offers no separate audio stream at all, such a file must be
-    self-contained — i.e. it does carry sound."""
+    self-contained — i.e. it does carry sound. Exception: when the same
+    response also carries DASH (height-tagged, video-only) formats, the
+    sd/hd streams belong to the DASH family and are silent as well
+    (probed on a real Reel), so the assumption does not apply."""
     acodec, vcodec = f.get("acodec"), f.get("vcodec")
     if acodec not in (None, "none"):
         return True
-    if acodec is None and vcodec is None and not any_audio_track:
+    if acodec is None and vcodec is None and not any_audio_track \
+            and not has_dash:
         return True
     return False
 
@@ -376,6 +380,14 @@ def pick_formats(info):
         f.get("url") and f.get("acodec") not in (None, "none")
         and _is_audio_only(f, f.get("vcodec"), f.get("acodec"),
                            f.get("ext") or "")
+        for f in formats)
+    # DASH family present = height-tagged video-only streams (storyboard
+    # pseudo-formats excluded); see _fmt_has_audio for why it matters.
+    has_dash = any(
+        f.get("url") and f.get("height") and f.get("acodec") == "none"
+        and (f.get("ext") or "") != "mhtml"
+        and not (f.get("vcodec") == "none"
+                 and f.get("acodec") in (None, "none"))
         for f in formats)
     best_video = {}   # height -> format dict
     unknown_video = {}  # format_id -> format dict (no height reported)
@@ -422,7 +434,7 @@ def pick_formats(info):
                     "ext": ext,
                     "filesize_approx": size,
                     "is_audio": False,
-                    "has_audio": _fmt_has_audio(f, any_audio_track),
+                    "has_audio": _fmt_has_audio(f, any_audio_track, has_dash),
                     "note": f.get("format_note") or f"{h}p",
                 })
         else:
@@ -435,7 +447,7 @@ def pick_formats(info):
                     "ext": ext,
                     "filesize_approx": size,
                     "is_audio": False,
-                    "has_audio": _fmt_has_audio(f, any_audio_track),
+                    "has_audio": _fmt_has_audio(f, any_audio_track, has_dash),
                     "note": f.get("format_note") or fid.upper(),
                 })
     videos = [best_video[h][1] for h in sorted(best_video, reverse=True)]
