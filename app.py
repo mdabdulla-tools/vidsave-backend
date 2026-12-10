@@ -244,11 +244,49 @@ def _strategies(url, cookiefile=None):
     return out
 
 
+def _extraction_incomplete(info):
+    """True when an extraction offers NO way to produce a file with
+    sound: it contains video-only formats, but neither a separate
+    audio track nor any video format that carries audio itself.
+
+    Some hosts serve a degraded format set to some clients/IPs —
+    e.g. Facebook from datacenter IPs returns DASH video plus sd/hd
+    URLs that are in fact silent, while another client gets the same
+    set PLUS the DASH audio track. The degraded set still "succeeds",
+    so the chain must not stop there: audio rows would be empty,
+    sd/hd would be mislabelled as having sound, and merges would
+    fail with "No audio track available"."""
+    formats = info.get("formats") or []
+    if not formats and info.get("url"):
+        formats = [info]
+    has_video_only = False
+    for f in formats:
+        if not f.get("url"):
+            continue
+        vcodec, acodec = f.get("vcodec"), f.get("acodec")
+        ext = f.get("ext") or ""
+        if ext == "mhtml" or (vcodec == "none" and acodec in (None, "none")):
+            continue  # storyboard / thumbnail pseudo-format, not media
+        if _is_audio_only(f, vcodec, acodec, ext):
+            if acodec not in (None, "none"):
+                return False  # a separate audio track exists
+            continue
+        if acodec not in (None, "none"):
+            return False  # this video format carries its own sound
+        if acodec == "none":
+            has_video_only = True
+    return has_video_only
+
+
 def _extract(url, cookiefile=None, format_id=None):
     """Run the strategy chain. Returns (info, strategy_name).
 
-    Raises the last error if every strategy fails."""
+    Keeps the first COMPLETE extraction (see _extraction_incomplete);
+    if no strategy yields a complete one, falls back to the first
+    successful extraction. Raises the last error if every strategy
+    fails."""
     last_err = None
+    first_ok = None
     for name, opts, attempt_url in _strategies(url, cookiefile):
         if format_id:
             opts = dict(opts, format=format_id)
@@ -256,9 +294,14 @@ def _extract(url, cookiefile=None, format_id=None):
             with yt_dlp.YoutubeDL(opts) as ydl:
                 info = ydl.extract_info(attempt_url, download=False)
             if info is not None:
-                return info, name
+                if first_ok is None:
+                    first_ok = (info, name)
+                if not _extraction_incomplete(info):
+                    return info, name
         except Exception as e:  # try the next strategy
             last_err = e
+    if first_ok is not None:
+        return first_ok
     if last_err is not None:
         raise last_err
     raise RuntimeError("Could not read this link")
